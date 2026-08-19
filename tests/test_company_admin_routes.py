@@ -60,10 +60,14 @@ class TestCompanyAdminListsRoutes:
                     captured["in_col"] = col
                     captured["in_ids"] = ids
                     nxt = MagicMock()
-                    nxt.order.return_value.execute.return_value = routes_result
+                    # GET /routes ahora encadena .order().range(offset, offset+limit).execute()
+                    # (límite protector + has_more, F1 19 ago 2026)
+                    nxt.order.return_value.range.return_value.execute.return_value = routes_result
                     return nxt
 
-                chain.select.return_value.in_.side_effect = capture_in
+                # La query arranca con .select().is_("deleted_at", "null") antes
+                # de los filtros por rol (F1: las archivadas no consumen ventana).
+                chain.select.return_value.is_.return_value.in_.side_effect = capture_in
             return chain
 
         with patch("main.supabase") as mock_sb:
