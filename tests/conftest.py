@@ -227,6 +227,18 @@ def clear_rate_limits():
 
 
 @pytest.fixture(autouse=True)
+def clear_driver_id_cache():
+    """Limpia la caché user_id→driver_id entre tests (F1 rendimiento, 19 ago 2026).
+    Sin esto, un driver_id cacheado por get_user_driver_id en un test contamina
+    el siguiente (mismo fake user_id) → tests tipo 'driver not found' reciben
+    el id cacheado y nunca llegan al mock de Supabase."""
+    from main import _driver_id_cache
+    _driver_id_cache.clear()
+    yield
+    _driver_id_cache.clear()
+
+
+@pytest.fixture(autouse=True)
 def clear_msi_geocode_cache():
     """Clear MSI geocoding cache between tests (Miguel 21 may 2026).
     Sin esto, tests que llaman `_msi_geocode_one` con la misma stop reciben

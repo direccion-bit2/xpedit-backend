@@ -503,10 +503,20 @@ from cachetools import TTLCache as _TTLCache  # noqa: E402
 
 _user_profile_cache: _TTLCache = _TTLCache(maxsize=10000, ttl=60)
 
+# user_id → drivers.id. Un driver row nunca se reasigna a otro user (solo se
+# crea una vez y se borra con la cuenta), así que 5 min de TTL son seguros.
+# Motivo: get_user_driver_id corre en el camino de CADA ping GPS (~15s × driver)
+# y dentro de verify_route/stop/driver_access — sin caché era un SELECT síncrono
+# en el event loop por request (mismo patrón que el incidente del 5-may).
+# No se cachea la ausencia (None): el auto-create de /location debe poder
+# re-consultar inmediatamente.
+_driver_id_cache: _TTLCache = _TTLCache(maxsize=10000, ttl=300)
+
 
 def invalidate_user_cache(user_id: str) -> None:
     """Drop a single user profile from cache (call after role changes)."""
     _user_profile_cache.pop(user_id, None)
+    _driver_id_cache.pop(user_id, None)
 
 
 async def get_current_user(authorization: str = Header(default=None)):
@@ -606,16 +616,26 @@ async def require_admin_or_dispatcher(user=Depends(get_current_user)):
 # === OWNERSHIP HELPERS ===
 
 async def get_user_driver_id(user: dict) -> Optional[str]:
-    """Get the driver_id for the authenticated user"""
-    result = supabase.table("drivers").select("id, company_id").eq("user_id", user["id"]).limit(1).execute()
+    """Get the driver_id for the authenticated user (cached + thread-pooled)."""
+    user_id = user["id"]
+    cached = _driver_id_cache.get(user_id)
+    if cached is not None:
+        return cached
+    result = await asyncio.to_thread(
+        lambda: supabase.table("drivers").select("id, company_id").eq("user_id", user_id).limit(1).execute()
+    )
     if result.data:
-        return result.data[0]["id"]
+        driver_id = result.data[0]["id"]
+        _driver_id_cache[user_id] = driver_id
+        return driver_id
     return None
 
 
 async def verify_route_access(route_id: str, user: dict):
     """Verify the user can access this route. Returns route data or raises 403."""
-    route_result = supabase.table("routes").select("id, driver_id, company_id").eq("id", route_id).limit(1).execute()
+    route_result = await asyncio.to_thread(
+        lambda: supabase.table("routes").select("id, driver_id, company_id").eq("id", route_id).limit(1).execute()
+    )
     if not route_result.data:
         raise HTTPException(status_code=404, detail="Ruta no encontrada")
     route = route_result.data[0]
@@ -632,7 +652,9 @@ async def verify_route_access(route_id: str, user: dict):
         if route.get("company_id") and route["company_id"] == user.get("company_id"):
             return route
         if route["driver_id"]:
-            driver_result = supabase.table("drivers").select("company_id").eq("id", route["driver_id"]).limit(1).execute()
+            driver_result = await asyncio.to_thread(
+                lambda: supabase.table("drivers").select("company_id").eq("id", route["driver_id"]).limit(1).execute()
+            )
             if driver_result.data and driver_result.data[0].get("company_id") == user.get("company_id"):
                 return route
     raise HTTPException(status_code=403, detail="No tienes acceso a esta ruta")
@@ -640,7 +662,9 @@ async def verify_route_access(route_id: str, user: dict):
 
 async def verify_stop_access(stop_id: str, user: dict):
     """Verify the user can access this stop via route ownership."""
-    stop_result = supabase.table("stops").select("id, route_id").eq("id", stop_id).limit(1).execute()
+    stop_result = await asyncio.to_thread(
+        lambda: supabase.table("stops").select("id, route_id").eq("id", stop_id).limit(1).execute()
+    )
     if not stop_result.data:
         raise HTTPException(status_code=404, detail="Parada no encontrada")
     await verify_route_access(stop_result.data[0]["route_id"], user)
@@ -655,7 +679,9 @@ async def verify_driver_access(driver_id: str, user: dict):
     if driver_id == user_driver_id:
         return True
     if user["role"] in ("dispatcher", "company_admin") and user.get("company_id"):
-        driver_result = supabase.table("drivers").select("company_id").eq("id", driver_id).limit(1).execute()
+        driver_result = await asyncio.to_thread(
+            lambda: supabase.table("drivers").select("company_id").eq("id", driver_id).limit(1).execute()
+        )
         if driver_result.data and driver_result.data[0].get("company_id") == user.get("company_id"):
             return True
     raise HTTPException(status_code=403, detail="No tienes acceso a este conductor")
@@ -1414,7 +1440,9 @@ def _period_to_date_range(period: str) -> tuple[datetime, datetime]:
 
 async def _get_company_driver_ids(company_id: str) -> list[str]:
     """Get all driver IDs for a company, excluding admin/test accounts."""
-    result = supabase.table("drivers").select("id").eq("company_id", company_id).eq("active", True).execute()
+    result = await asyncio.to_thread(
+        lambda: supabase.table("drivers").select("id").eq("company_id", company_id).eq("active", True).execute()
+    )
     return [d["id"] for d in (result.data or []) if d["id"] not in ADMIN_EXCLUDE_IDS]
 
 
@@ -1442,12 +1470,14 @@ async def download_apk(request: Request):
         ua = request.headers.get("user-agent", "unknown")
         fingerprint = hashlib.sha256(f"{ip}:{ua}".encode()).hexdigest()[:32]
 
-        supabase.table("app_downloads").insert({
-            "fingerprint": fingerprint,
-            "ip_address": ip,
-            "user_agent": ua[:500],
-            "source": "web",
-        }).execute()
+        await asyncio.to_thread(
+            lambda: supabase.table("app_downloads").insert({
+                "fingerprint": fingerprint,
+                "ip_address": ip,
+                "user_agent": ua[:500],
+                "source": "web",
+            }).execute()
+        )
     except Exception as e:
         logger.error(f"Download tracking error: {e}")
         sentry_sdk.capture_exception(e)
@@ -1456,8 +1486,14 @@ async def download_apk(request: Request):
 
 
 OSRM_URL = os.getenv("OSRM_URL", "http://router.project-osrm.org")
-OSRM_MAX_RETRIES = 8  # Persist: better to wait than fall back to haversine
-OSRM_RETRY_DELAYS = [1.5, 2.0, 2.0, 3.0, 3.0, 4.0, 5.0, 6.0]  # ~26s total wait max
+# 19 ago 2026 (F1 rendimiento): 8 reintentos = hasta ~26s de spinner dentro de
+# /optimize. 5 reintentos (~10s de backoff máx: 1.5+2+2+3, más los requests)
+# cubren los blips habituales del OSRM público; si aun así falla, cae a
+# ORS/haversine como siempre. Env-tunable para restaurar el comportamiento
+# antiguo sin deploy (OSRM_MAX_RETRIES=8). max(1,...) evita que un 0/negativo
+# en el env desactive OSRM en silencio y queme la cuota gratuita de ORS.
+OSRM_MAX_RETRIES = max(1, int(os.getenv("OSRM_MAX_RETRIES", "5")))
+OSRM_RETRY_DELAYS = [1.5, 2.0, 2.0, 3.0, 3.0, 4.0, 5.0, 6.0]  # se indexa con min(attempt, len-1)
 OSRM_CHUNK_SIZE = 100  # Max sources per chunked request
 
 # OpenRouteService — fallback regional para LATAM/US donde OSRM público no cubre.
@@ -2140,16 +2176,32 @@ async def claim_trial(request: Request, user=Depends(get_current_user)):
 async def get_driver(driver_id: str, user=Depends(get_current_user)):
     """Obtiene los datos de un conductor por ID. Verifica permisos de acceso."""
     await verify_driver_access(driver_id, user)
-    result = supabase.table("drivers").select("*").eq("id", driver_id).single().execute()
+    result = await asyncio.to_thread(
+        lambda: supabase.table("drivers").select("*").eq("id", driver_id).single().execute()
+    )
     return result.data
 
 
 # -- Rutas --
 
 @app.get("/routes", tags=["routes"], summary="Listar rutas")
-async def get_routes(driver_id: Optional[str] = None, date: Optional[str] = None, user=Depends(get_current_user)):
-    """Lista rutas con sus paradas. Filtradas por propiedad del usuario y opcionalmente por conductor o fecha."""
-    query = supabase.table("routes").select("*, stops(*)")
+async def get_routes(
+    driver_id: Optional[str] = None,
+    date: Optional[str] = None,
+    limit: int = Query(default=500, ge=1, le=1000),
+    offset: int = Query(default=0, ge=0),
+    user=Depends(get_current_user),
+):
+    """Lista rutas con sus paradas. Filtradas por propiedad del usuario y opcionalmente por conductor o fecha.
+
+    `limit` (default 500, máx 1000) + `offset`: tope protector — sin él, un
+    histórico largo descargaba TODAS las rutas con TODAS sus paradas embebidas
+    en cada llamada (PostgREST ya capaba a ~1000 en silencio). La respuesta
+    incluye `has_more` (aditivo) para que el consumidor detecte truncamiento y
+    pagine con `offset`. Se filtra `deleted_at IS NULL` aquí (este cliente usa
+    service_role y bypasea la RLS que ya ocultaba archivadas a los clientes
+    directos): las rutas archivadas por /clear y DELETE no consumen ventana."""
+    query = supabase.table("routes").select("*, stops(*)").is_("deleted_at", "null")
 
     if user["role"] == "admin":
         if driver_id:
@@ -2159,7 +2211,9 @@ async def get_routes(driver_id: Optional[str] = None, date: Optional[str] = None
         # empresa. company_admin es el rol que minta /company/register; sin incluirlo aquí
         # el panel de empresa recibía [] al listar rutas (mismo patrón que assign-driver,
         # que ya acepta company_admin vía require_admin_or_dispatcher).
-        company_drivers = supabase.table("drivers").select("id").eq("company_id", user.get("company_id")).execute()
+        company_drivers = await asyncio.to_thread(
+            lambda: supabase.table("drivers").select("id").eq("company_id", user.get("company_id")).execute()
+        )
         company_driver_ids = [d["id"] for d in (company_drivers.data or [])]
         if driver_id:
             if driver_id not in company_driver_ids:
@@ -2181,9 +2235,11 @@ async def get_routes(driver_id: Optional[str] = None, date: Optional[str] = None
     if date:
         query = query.eq("date", date)
 
-    query = query.order("created_at", desc=True)
-    result = query.execute()
-    return {"routes": result.data}
+    # range() es inclusivo: pedimos limit+1 filas para detectar si hay más.
+    query = query.order("created_at", desc=True).range(offset, offset + limit)
+    result = await asyncio.to_thread(query.execute)
+    rows = result.data or []
+    return {"routes": rows[:limit], "has_more": len(rows) > limit}
 
 
 @app.post("/routes", tags=["routes"], summary="Crear ruta")
@@ -2208,7 +2264,9 @@ async def create_route(route: RouteCreate, user=Depends(get_current_user)):
     # el comportamiento es idéntico al actual → cero impacto para drivers sueltos.
     driver_company_id = None
     try:
-        driver_q = supabase.table("drivers").select("company_id").eq("id", route_request.driver_id).limit(1).execute()
+        driver_q = await asyncio.to_thread(
+            lambda: supabase.table("drivers").select("company_id").eq("id", route_request.driver_id).limit(1).execute()
+        )
         driver_company_id = driver_q.data[0].get("company_id") if driver_q.data else None
     except Exception as e:
         logger.warning(f"No se pudo resolver company_id del driver: {e}")
@@ -2225,7 +2283,9 @@ async def create_route(route: RouteCreate, user=Depends(get_current_user)):
     if driver_company_id:
         route_data["company_id"] = driver_company_id
 
-    route_result = supabase.table("routes").insert(route_data).execute()
+    route_result = await asyncio.to_thread(
+        lambda: supabase.table("routes").insert(route_data).execute()
+    )
     route_row = safe_first(route_result)
     if not route_row:
         raise HTTPException(status_code=500, detail="Error al crear la ruta")
@@ -2260,7 +2320,9 @@ async def create_route(route: RouteCreate, user=Depends(get_current_user)):
         logger.warning(f"Stop enrichment failed: {e}")
         sentry_sdk.capture_exception(e)
 
-    stops_insert = supabase.table("stops").insert(stops_data).execute()
+    stops_insert = await asyncio.to_thread(
+        lambda: supabase.table("stops").insert(stops_data).execute()
+    )
     if not stops_insert.data:
         logger.error(f"Failed to insert stops for route {route_id}")
         raise HTTPException(status_code=500, detail="Error al crear las paradas de la ruta")
@@ -2271,7 +2333,9 @@ async def create_route(route: RouteCreate, user=Depends(get_current_user)):
         await notify_driver_route_assigned(route_request.driver_id, route_id)
 
     # Devolver ruta completa
-    result = supabase.table("routes").select("*, stops(*)").eq("id", route_id).single().execute()
+    result = await asyncio.to_thread(
+        lambda: supabase.table("routes").select("*, stops(*)").eq("id", route_id).single().execute()
+    )
     return result.data
 
 
@@ -2602,7 +2666,9 @@ async def complete_route(route_id: str, user=Depends(get_current_user)):
     route = safe_first(result)
     if not route:
         # Already completed (or doesn't exist). Idempotent path.
-        existing = supabase.table("routes").select("id, status, completed_at, deleted_at").eq("id", route_id).limit(1).execute()
+        existing = await asyncio.to_thread(
+            lambda: supabase.table("routes").select("id, status, completed_at, deleted_at").eq("id", route_id).limit(1).execute()
+        )
         if existing.data:
             return {"success": True, "route": existing.data[0], "already_finalized": True}
         raise HTTPException(status_code=404, detail="Ruta no encontrada")
@@ -2632,14 +2698,18 @@ async def clear_route(route_id: str, user=Depends(get_current_user)):
     )
     route = safe_first(result)
     if not route:
-        existing = supabase.table("routes").select("id, status, deleted_at").eq("id", route_id).limit(1).execute()
+        existing = await asyncio.to_thread(
+            lambda: supabase.table("routes").select("id, status, deleted_at").eq("id", route_id).limit(1).execute()
+        )
         if existing.data:
             return {"success": True, "route": existing.data[0], "already_archived": True}
         raise HTTPException(status_code=404, detail="Ruta no encontrada")
 
     # Count stops cascaded by the trigger so the client can show a
     # confirmation toast ("ruta y 7 paradas archivadas").
-    stops_count = supabase.table("stops").select("id", count="exact").eq("route_id", route_id).not_.is_("deleted_at", None).execute()
+    stops_count = await asyncio.to_thread(
+        lambda: supabase.table("stops").select("id", count="exact").eq("route_id", route_id).not_.is_("deleted_at", None).execute()
+    )
     return {
         "success": True,
         "route": route,
@@ -2676,12 +2746,16 @@ async def delete_route(route_id: str, user=Depends(get_current_user)):
     )
     route = safe_first(result)
     if not route:
-        existing = supabase.table("routes").select("id, deleted_at").eq("id", route_id).limit(1).execute()
+        existing = await asyncio.to_thread(
+            lambda: supabase.table("routes").select("id, deleted_at").eq("id", route_id).limit(1).execute()
+        )
         if existing.data:
             return {"success": True, "already_deleted": True}
         raise HTTPException(status_code=404, detail="Ruta no encontrada")
     # Count stops cascaded by the trigger (deleted_at now set) for a client toast.
-    stops_count = supabase.table("stops").select("id", count="exact").eq("route_id", route_id).not_.is_("deleted_at", None).execute()
+    stops_count = await asyncio.to_thread(
+        lambda: supabase.table("stops").select("id", count="exact").eq("route_id", route_id).not_.is_("deleted_at", None).execute()
+    )
     return {"success": True, "stops_deleted": stops_count.count or 0}
 
 
@@ -2892,13 +2966,11 @@ async def mark_stop(body: StopMarkRequest, user=Depends(get_current_user)):
     marked_at = body.marked_at or now_iso
 
     # driver_id (drivers.id) del usuario autenticado, para trazar el log.
+    # Vía get_user_driver_id: cacheado 5 min → en el caso típico este roundtrip
+    # desaparece (y verify_stop_access más abajo reutiliza la misma caché).
     driver_id = None
     try:
-        drv = await asyncio.to_thread(
-            lambda: supabase.table("drivers").select("id").eq("user_id", user["id"]).limit(1).execute()
-        )
-        drow = safe_first(drv)
-        driver_id = drow["id"] if drow else None
+        driver_id = await get_user_driver_id(user)
     except Exception:
         driver_id = None
 
@@ -3286,13 +3358,17 @@ class PushTokenUpdate(BaseModel):
 async def update_push_token(driver_id: str, body: PushTokenUpdate, user=Depends(get_current_user)):
     """Save Expo push token for a driver. Uses service role to bypass RLS."""
     # Verify the driver belongs to the authenticated user
-    driver = supabase.table("drivers").select("id, user_id").eq("id", driver_id).execute()
+    driver = await asyncio.to_thread(
+        lambda: supabase.table("drivers").select("id, user_id").eq("id", driver_id).execute()
+    )
     if not driver.data:
         raise HTTPException(status_code=404, detail="Driver not found")
     if driver.data[0]["user_id"] != user["id"]:
         raise HTTPException(status_code=403, detail="Not your driver profile")
 
-    supabase.table("drivers").update({"push_token": body.push_token}).eq("id", driver_id).execute()
+    await asyncio.to_thread(
+        lambda: supabase.table("drivers").update({"push_token": body.push_token}).eq("id", driver_id).execute()
+    )
     return {"success": True}
 
 
@@ -3322,6 +3398,7 @@ async def update_location(location: LocationUpdate, user=Depends(get_current_use
             row = safe_first(new_driver)
             if row:
                 user_driver_id = row["id"]
+                _driver_id_cache[user["id"]] = user_driver_id
                 logger.warning(
                     "auto-created driver row for user_id=%s in POST /location (best-effort)",
                     user["id"],
@@ -3363,12 +3440,14 @@ async def update_location(location: LocationUpdate, user=Depends(get_current_use
 async def get_latest_location(driver_id: str, user=Depends(get_current_user)):
     """Obtiene la última ubicación GPS conocida de un conductor."""
     await verify_driver_access(driver_id, user)
-    result = supabase.table("location_history")\
-        .select("*")\
-        .eq("driver_id", driver_id)\
-        .order("recorded_at", desc=True)\
-        .limit(1)\
-        .execute()
+    result = await asyncio.to_thread(
+        lambda: supabase.table("location_history")
+            .select("*")
+            .eq("driver_id", driver_id)
+            .order("recorded_at", desc=True)
+            .limit(1)
+            .execute()
+    )
 
     if not result.data:
         return {"success": False, "error": "Sin ubicación registrada"}
@@ -3387,7 +3466,8 @@ async def get_location_history(driver_id: str, route_id: Optional[str] = None, l
     if route_id:
         query = query.eq("route_id", route_id)
 
-    result = query.order("recorded_at", desc=True).limit(limit).execute()
+    q = query.order("recorded_at", desc=True).limit(limit)
+    result = await asyncio.to_thread(q.execute)
     return {"locations": result.data}
 
 
@@ -3489,14 +3569,16 @@ async def api_send_customer_notification(request: CustomerNotificationRequest, u
     if request.stop_id:
         try:
             driver_id = await get_user_driver_id(user)
-            notif = supabase.table("customer_notifications").insert({
-                "stop_id": request.stop_id,
-                "route_id": request.route_id,
-                "driver_id": driver_id,
-                "alert_type": request.alert_type,
-                "phone": request.customer_phone or "",
-                "message": f"[{request.alert_type}] {request.stop_address}",
-            }).execute()
+            notif = await asyncio.to_thread(
+                lambda: supabase.table("customer_notifications").insert({
+                    "stop_id": request.stop_id,
+                    "route_id": request.route_id,
+                    "driver_id": driver_id,
+                    "alert_type": request.alert_type,
+                    "phone": request.customer_phone or "",
+                    "message": f"[{request.alert_type}] {request.stop_address}",
+                }).execute()
+            )
             if notif.data:
                 notification_id = notif.data[0].get("id")
         except Exception as e:
@@ -10555,8 +10637,8 @@ async def closures_active(user=Depends(get_current_user)):
         now = datetime.now(timezone.utc)
         cutoff_past = (now - timedelta(hours=1)).isoformat()
         cutoff_future = (now + timedelta(days=7)).isoformat()
-        result = (
-            supabase.table("street_closures")
+        result = await asyncio.to_thread(
+            lambda: supabase.table("street_closures")
             .select(
                 "id, city, street_name, segment_from, segment_to, "
                 "closure_type, reason, starts_at, ends_at, all_day, "
@@ -10596,10 +10678,12 @@ async def closures_near(
         raise HTTPException(status_code=400, detail="radius_m must be between 1 and 50000")
     _verify_closures_access(user["id"])
     try:
-        result = supabase.rpc(
-            "closures_near",
-            {"p_lat": lat, "p_lng": lng, "p_radius_m": radius_m},
-        ).execute()
+        result = await asyncio.to_thread(
+            lambda: supabase.rpc(
+                "closures_near",
+                {"p_lat": lat, "p_lng": lng, "p_radius_m": radius_m},
+            ).execute()
+        )
         return {"closures": result.data or []}
     except Exception as e:
         logger.warning(f"closures_near RPC failed: {e}")
@@ -12141,6 +12225,9 @@ async def delete_account(user=Depends(get_current_user)):
             # Delete the driver record
             try:
                 supabase.table("drivers").delete().eq("id", driver_id).execute()
+                # La caché user_id→driver_id no debe sobrevivir al borrado
+                # (defensivo: el JWT muere con la cuenta, pero por si acaso).
+                invalidate_user_cache(user_id)
             except Exception as e:
                 deletion_errors.append(f"drivers: {e}")
                 # If the driver row didn't go away, the auth.users row will
@@ -12414,12 +12501,14 @@ async def check_scheduled_posts():
     """Check and publish scheduled posts that are due."""
     try:
         now = datetime.now(timezone.utc).isoformat()
-        result = supabase.table("social_posts")\
-            .select("id")\
-            .eq("status", "scheduled")\
-            .lte("scheduled_at", now)\
-            .lt("retry_count", 3)\
-            .execute()
+        result = await asyncio.to_thread(
+            lambda: supabase.table("social_posts")
+                .select("id")
+                .eq("status", "scheduled")
+                .lte("scheduled_at", now)
+                .lt("retry_count", 3)
+                .execute()
+        )
 
         for post in (result.data or []):
             logger.info(f"Social publishing scheduled post: {post['id']}")
@@ -13072,7 +13161,9 @@ async def health_check():
 
     # Check Supabase DB
     try:
-        result = supabase.table("drivers").select("id", count="exact").limit(1).execute()
+        result = await asyncio.to_thread(
+            lambda: supabase.table("drivers").select("id", count="exact").limit(1).execute()
+        )
         checks["database"] = {"status": "ok", "drivers_count": result.count}
     except Exception as e:
         checks["database"] = {"status": "error", "detail": str(e)[:100]}
@@ -14675,7 +14766,9 @@ async def periodic_health_check():
     """Health check periodico que reporta a Sentry Crons. Incluye verificación de Google Places."""
     global _places_api_healthy, _places_api_last_alert, _places_api_last_check
     try:
-        result = supabase.table("drivers").select("id", count="exact").limit(1).execute()
+        result = await asyncio.to_thread(
+            lambda: supabase.table("drivers").select("id", count="exact").limit(1).execute()
+        )
         db_ok = result.count is not None
         scheduler_ok = social_scheduler.running if social_scheduler else False
 
@@ -14715,10 +14808,14 @@ async def periodic_health_check():
         # Check Resend email activity (alert if 0 emails in 24h and there are active routes)
         try:
             yesterday = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
-            email_count = supabase.table("email_log").select("id", count="exact").gte("created_at", yesterday).limit(1).execute()
+            email_count = await asyncio.to_thread(
+                lambda: supabase.table("email_log").select("id", count="exact").gte("created_at", yesterday).limit(1).execute()
+            )
             emails_24h = email_count.count or 0
             if emails_24h == 0:
-                active_routes = supabase.table("routes").select("id", count="exact").eq("status", "in_progress").limit(1).execute()
+                active_routes = await asyncio.to_thread(
+                    lambda: supabase.table("routes").select("id", count="exact").eq("status", "in_progress").limit(1).execute()
+                )
                 if (active_routes.count or 0) > 0:
                     logger.warning("Resend alert: 0 emails in 24h with active routes")
                     sentry_sdk.capture_message("Resend may be down: 0 emails sent in 24h with active routes", level="warning")

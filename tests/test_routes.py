@@ -290,7 +290,9 @@ class TestRoutesList:
                 if name == "drivers":
                     chain.select.return_value.eq.return_value.limit.return_value.execute.return_value = driver_lookup
                 elif name == "routes":
-                    chain.select.return_value.eq.return_value.order.return_value.execute.return_value = routes_result
+                    # Cadena real tras F1 (19 ago 2026):
+                    # select().is_("deleted_at","null").eq(driver_id).order().range().execute()
+                    chain.select.return_value.is_.return_value.eq.return_value.order.return_value.range.return_value.execute.return_value = routes_result
                 return chain
 
             mock_sb.table = MagicMock(side_effect=table_dispatch)
@@ -299,7 +301,10 @@ class TestRoutesList:
 
         assert response.status_code == 200
         data = response.json()
-        assert "routes" in data
+        # Assert endurecido: la ruta mockeada debe llegar a la respuesta (antes
+        # solo se comprobaba la clave y el test pasaba en vacío con mock rot).
+        assert data["routes"][0]["id"] == "route-1"
+        assert data["has_more"] is False
 
     @pytest.mark.asyncio
     async def test_list_routes_no_driver_profile(self, client):

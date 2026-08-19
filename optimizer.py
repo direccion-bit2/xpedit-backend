@@ -602,19 +602,22 @@ def hybrid_optimize_route(
     # === PRIORITY 1: PyVRP (best quality) ===
     if HAS_PYVRP:
         try:
-            # Generous time limits - quality over speed
+            # 19 ago 2026 (F1 rendimiento): escalera recortada ~30%. PyVRP llega a
+            # <1% de gap en los primeros segundos para n<=100; los segundos extra
+            # apenas mejoraban la ruta y el driver los pasa mirando el spinner
+            # (el total percibido de /optimize = matriz OSRM + este solve).
             if n <= 15:
-                time_limit = 5
+                time_limit = 3
             elif n <= 30:
-                time_limit = 8
+                time_limit = 6
             elif n <= 50:
-                time_limit = 12
+                time_limit = 9
             elif n <= 100:
-                time_limit = 20
+                time_limit = 14
             elif n <= 200:
-                time_limit = 30
+                time_limit = 20
             else:
-                time_limit = 45
+                time_limit = 30
 
             logger.info(f"Hybrid optimizer: using PyVRP for {n} stops (time_limit={time_limit}s)")
             result = solve_with_pyvrp(
